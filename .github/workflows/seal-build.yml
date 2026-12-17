@@ -1,0 +1,130 @@
+# Seal build workflow: golang.org/x/net has no GitHub Actions CI upstream
+# (it is tested on Go's own LUCI builders, which run `go test ./...` on the
+# two supported Go releases). This workflow mirrors that: it packs the module
+# zip with golang.org/x/mod/zip.CreateFromDir (the proxy's own algorithm) and
+# runs the full test suite.
+name: seal-build
+
+on:
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: "Space-separated top-level test names to run (empty = full suite)"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  build-test:
+    name: build-test (go ${{ matrix.go }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        go: ["1.24.x", "1.25.x"]
+    env:
+      GOTOOLCHAIN: local
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ${{ matrix.go }}
+          cache: true
+          cache-dependency-path: go.sum
+
+      - name: Pack module zip
+        if: matrix.go == '1.24.x'
+        run: |
+          set -euo pipefail
+          # Pack from a copy of the tree without this Seal-authored workflow,
+          # so the zip keeps the public member set (upstream ships no .github).
+          mkdir -p "$RUNNER_TEMP/modsrc" "$RUNNER_TEMP/mkzip" "$RUNNER_TEMP/out"
+          rsync -a --exclude=.git --exclude=.github/workflows/seal-build.yml ./ "$RUNNER_TEMP/modsrc/"
+          find "$RUNNER_TEMP/modsrc/.github" -depth -type d -empty -delete
+          cat > "$RUNNER_TEMP/mkzip/main.go" <<'EOF'
+          package main
+
+          import (
+          	"log"
+          	"os"
+
+          	"golang.org/x/mod/module"
+          	"golang.org/x/mod/zip"
+          )
+
+          func main() {
+          	m := module.Version{Path: os.Args[1], Version: os.Args[2]}
+          	f, err := os.Create(os.Args[4])
+          	if err != nil {
+          		log.Fatal(err)
+          	}
+          	defer f.Close()
+          	if err := zip.CreateFromDir(f, m, os.Args[3]); err != nil {
+          		log.Fatal(err)
+          	}
+          	log.Printf("created module zip: %s", os.Args[4])
+          }
+          EOF
+          cd "$RUNNER_TEMP/mkzip"
+          go mod init example.com/mkzip
+          go get golang.org/x/mod@v0.28.0
+          go run . golang.org/x/net v0.45.0 "$RUNNER_TEMP/modsrc" "$RUNNER_TEMP/out/v0.45.0.zip"
+          unzip -l "$RUNNER_TEMP/out/v0.45.0.zip" | tail -1
+
+      - name: Upload module zip
+        if: matrix.go == '1.24.x'
+        uses: actions/upload-artifact@v4
+        with:
+          name: go-module-zip
+          path: ${{ runner.temp }}/out/v0.45.0.zip
+          if-no-files-found: error
+
+      - name: Build
+        run: go build ./...
+
+      - name: Test
+        env:
+          TEST_FILTER: ${{ inputs.test-filter }}
+        run: |
+          set -uo pipefail
+          if [ -n "$TEST_FILTER" ]; then
+            RUN_ARGS=(-run "^($(echo "$TEST_FILTER" | tr ' ' '|'))$")
+          else
+            RUN_ARGS=()
+          fi
+          go test -json "${RUN_ARGS[@]}" ./... > "$RUNNER_TEMP/test.json"
+          status=$?
+          J="$RUNNER_TEMP/test.json"
+          # Per-package results
+          echo "===== Package results ====="
+          jq -r 'select(.Action=="pass" or .Action=="fail" or .Action=="skip") | select(.Test==null) | "\(.Action | ascii_upcase)\t\(.Package)"' "$J" | sort -k2
+          # Build failures / failing test output
+          if [ "$status" -ne 0 ]; then
+            echo "===== Failure output ====="
+            jq -r 'select(.Action=="output") | .Output' "$J" | grep -v '^=== \(RUN\|PAUSE\|CONT\)' | grep -B5 -A20 -E 'FAIL|panic|cannot|undefined' | head -400
+            jq -r 'select(.Action=="fail" and .Test!=null) | "FAILED TEST: \(.Package) \(.Test)"' "$J"
+          fi
+          # Fail closed when specific tests were selected
+          if [ -n "$TEST_FILTER" ]; then
+            for t in $TEST_FILTER; do
+              jq -e --arg t "$t" 'select(.Action=="run" and (.Test==$t or (.Test|startswith($t+"/"))))' "$J" > /dev/null || { echo "selected test $t did not run"; status=1; }
+            done
+          fi
+          # Skipped tests, one line each with its reason
+          echo "===== Skipped tests (with reasons) ====="
+          jq -rs '
+            (map(select(.Action=="output" and .Test!=null)) | group_by(.Package+" "+.Test)
+              | map({key: (.[0].Package+" "+.[0].Test), value: ([.[].Output | select(test("^\\s+\\S+\\.go:\\d+:"))] | last // "" | gsub("^\\s+|\\s+$";""))}) | from_entries) as $out
+            | .[] | select(.Action=="skip" and .Test!=null)
+            | "SKIP \(.Package) \(.Test): \($out[.Package+" "+.Test] // "no reason printed")"' "$J"
+          echo "===== Test summary ====="
+          pass=$(jq -r 'select(.Action=="pass" and .Test!=null) | .Test' "$J" | wc -l)
+          fail=$(jq -r 'select(.Action=="fail" and .Test!=null) | .Test' "$J" | wc -l)
+          skip=$(jq -r 'select(.Action=="skip" and .Test!=null) | .Test' "$J" | wc -l)
+          pkgs=$(jq -r 'select(.Action=="pass" and .Test==null) | .Package' "$J" | wc -l)
+          echo "Go $(go env GOVERSION): tests (incl. subtests) passed=$pass failed=$fail skipped=$skip; packages passed=$pkgs; go test exit=$status"
+          exit $status
